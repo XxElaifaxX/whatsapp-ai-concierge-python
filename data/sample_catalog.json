@@ -1,0 +1,118 @@
+{
+  "store_info": {
+    "name": "NovaTech Store",
+    "currency": "USD",
+    "tagline": "Tecnología y accesorios de alto rendimiento con envío rápido"
+  },
+  "products": [
+    {
+      "sku": "NT-LAP-01",
+      "name": "NovaBook Pro 14",
+      "category": "Laptops",
+      "price": 1199.0,
+      "stock": 8,
+      "description": "Laptop ultradelgada de 14 pulgadas, procesador 12 núcleos, 16 GB RAM, SSD NVMe 512 GB y batería de hasta 14 horas.",
+      "tags": ["laptop", "portatil", "computadora", "notebook", "trabajo", "programacion"]
+    },
+    {
+      "sku": "NT-AUD-01",
+      "name": "SoundPulse ANC Pro",
+      "category": "Audio",
+      "price": 149.0,
+      "stock": 24,
+      "description": "Auriculares inalámbricos Bluetooth 5.3 con cancelación activa de ruido, micrófono HD y 40 horas de autonomía.",
+      "tags": ["auriculares", "audifonos", "bluetooth", "anc", "musica", "headphones"]
+    },
+    {
+      "sku": "NT-KEY-01",
+      "name": "KeyForge Mechanical 75%",
+      "category": "Periféricos",
+      "price": 89.5,
+      "stock": 15,
+      "description": "Teclado mecánico compacto formato 75% con switches táctiles hot-swap, retroiluminación RGB y conexión USB-C / Bluetooth.",
+      "tags": ["teclado", "mecanico", "keyboard", "rgb", "oficina", "gaming"]
+    },
+    {
+      "sku": "NT-MOU-01",
+      "name": "AeroGlide Wireless Mouse",
+      "category": "Periféricos",
+      "price": 59.0,
+      "stock": 0,
+      "description": "Mouse ergonómico inalámbrico con sensor óptico de 16000 DPI, recarga USB-C y emparejamiento multidispositivo.",
+      "tags": ["mouse", "raton", "inalambrico", "ergonomico", "oficina"]
+    },
+    {
+      "sku": "NT-MON-01",
+      "name": "VisionView 27 4K USB-C",
+      "category": "Monitores",
+      "price": 379.0,
+      "stock": 6,
+      "description": "Monitor IPS de 27 pulgadas resolución 4K UHD con carga Power Delivery de 65W por USB-C y soporte regulable en altura.",
+      "tags": ["monitor", "pantalla", "4k", "usbc", "diseno", "oficina"]
+    },
+    {
+      "sku": "NT-CHG-01",
+      "name": "VoltMax 100W GaN Charger",
+      "category": "Accesorios",
+      "price": 45.0,
+      "stock": 40,
+      "description": "Cargador compacto de nitruro de galio (GaN) de 100W con 3 puertos USB-C y 1 puerto USB-A para laptop y smartphone.",
+      "tags": ["cargador", "gan", "100w", "usbc", "energia", "charger"]
+    },
+    {
+      "sku": "NT-WEB-01",
+      "name": "StreamCam 4K HDR",
+      "category": "Video",
+      "price": 119.0,
+      "stock": 11,
+      "description": "Cámara web 4K HDR con enfoque automático rápido, micrófono dual con reducción de ruido y tapa física de privacidad.",
+      "tags": ["camara", "webcam", "streaming", "videollamadas", "4k"]
+    },
+    {
+      "sku": "NT-HUB-01",
+      "name": "DockStation 9-in-1 USB-C",
+      "category": "Accesorios",
+      "price": 64.0,
+      "stock": 19,
+      "description": "Hub multipuerto de aluminio con HDMI 4K 60Hz, Ethernet Gigabit, lector SD/microSD y pass-through de carga 100W.",
+      "tags": ["hub", "dock", "adaptador", "usbc", "hdmi", "ethernet"]
+    }
+  ],
+  "faqs": [
+    {
+      "sku": "FAQ-HORARIOS",
+      "name": "Horarios de atención",
+      "category": "FAQ",
+      "description": "Nuestro horario de atención es de lunes a viernes de 9:00 a 19:00 y sábados de 10:00 a 15:00. Domingos y feriados permanecemos cerrados para despachos, pero nuestro asistente virtual atiende 24/7.",
+      "tags": ["horario", "horarios", "hora", "abierto", "cerrado", "atencion", "dias"]
+    },
+    {
+      "sku": "FAQ-PAGOS",
+      "name": "Métodos de pago",
+      "category": "FAQ",
+      "description": "Aceptamos tarjetas de crédito y débito (Visa, Mastercard), transferencia bancaria, pagos móviles instantáneos y PayPal. Todos los precios están expresados en USD.",
+      "tags": ["pago", "pagos", "tarjeta", "transferencia", "paypal", "efectivo", "cuotas", "metodo"]
+    },
+    {
+      "sku": "FAQ-ENVIOS",
+      "name": "Envíos y entregas",
+      "category": "FAQ",
+      "description": "Realizamos envíos a todo el país en 24 a 72 horas hábiles. El envío es gratuito en pedidos superiores a $150 USD; para montos menores tiene una tarifa plana de $7 USD.",
+      "tags": ["envio", "envios", "entrega", "delivery", "domicilio", "despacho", "tiempo", "costo"]
+    },
+    {
+      "sku": "FAQ-GARANTIA",
+      "name": "Garantía y devoluciones",
+      "category": "FAQ",
+      "description": "Todos nuestros productos incluyen garantía oficial de 12 meses contra defectos de fábrica y política de devolución o cambio sin costo dentro de los primeros 15 días calendario.",
+      "tags": ["garantia", "devolucion", "devoluciones", "cambio", "reembolso", "falla", "reclamo"]
+    },
+    {
+      "sku": "FAQ-UBICACION",
+      "name": "Ubicación y retiro en tienda",
+      "category": "FAQ",
+      "description": "Operamos principalmente de forma online con centro de retiro en Av. Innovación 450, Distrito Tecnológico. Puedes retirar tu pedido sin costo una vez confirmada la compra.",
+      "tags": ["ubicacion", "direccion", "tienda", "retiro", "sucursal", "donde"]
+    }
+  ]
+}

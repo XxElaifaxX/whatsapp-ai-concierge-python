@@ -4,12 +4,21 @@ from __future__ import annotations
 
 import logging
 import re
+import threading
 import time
-from collections import defaultdict, deque
+from collections import OrderedDict, deque
 from dataclasses import dataclass, field
 from typing import Callable
 
-from core.ai_engine import CATALOG_TRIGGERS, GREETING_TRIGGERS, ConversationalAIEngine
+from adapters.meta_cloud_adapter import mask_phone
+from core.ai_engine import (
+    CATALOG_TRIGGERS,
+    DEFAULT_MAX_MESSAGE_CHARS,
+    GREETING_TRIGGERS,
+    ConversationalAIEngine,
+    sanitize_customer_name,
+    sanitize_user_message,
+)
 from core.catalog_manager import CatalogManager, normalize_text
 from core.database import DatabaseManager
 
@@ -56,6 +65,33 @@ RESUME_TRIGGERS: tuple[str, ...] = (
     "reanudar bot",
 )
 
+# Spec/model patterns that should never be mistaken for purchase quantities
+_SPEC_NUMBER_RE = re.compile(
+    r"\b(?:"
+    r"\d+(?:[.,]\d+)?\s*(?:k|w|gb|tb|mb|hz|ghz|mhz|mm|cm|ml|g|kg|mah|v|a|p|%|in|pulgadas?)\b|"
+    r"(?:pro|air|max|plus|ultra|mini|gen|mk|serie|series|modelo|model|usb|hdmi|bt|wifi)\s*[-#]?\s*\d+\b|"
+    r"v\d+\b"
+    r")",
+    re.IGNORECASE,
+)
+
+_EXPLICIT_QTY_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\b(\d{1,2})\s*(?:unidades?|uds?\.?|piezas?|pzas?\.?|equipos?|cajas?|paquetes?)\b", re.IGNORECASE),
+    re.compile(r"\b(?:x|por)\s*(\d{1,2})\b|\b(\d{1,2})\s*x\b", re.IGNORECASE),
+    re.compile(
+        r"\b(?:comprar|quiero|llevo|pedir|ordenar|reservar|encargar|cotizar|dame|necesito|buy|order)\s+(\d{1,2})\b",
+        re.IGNORECASE,
+    ),
+)
+
+
+def _matches_any_trigger(normalized_text: str, triggers: tuple[str, ...]) -> bool:
+    """Match triggers on whole word boundaries so 'despedir' does not match 'pedir'."""
+    for trigger in triggers:
+        if re.search(rf"\b{re.escape(trigger)}\b", normalized_text):
+            return True
+    return False
+
 
 @dataclass
 class OrchestratorResult:
@@ -74,37 +110,64 @@ class OrchestratorResult:
 
 
 class SlidingWindowRateLimiter:
-    """In-memory per-user sliding window rate limiter."""
+    """Thread-safe, memory-bounded per-user sliding window rate limiter."""
 
     def __init__(
         self,
         max_messages: int = 10,
         window_seconds: int = 60,
+        max_tracked_users: int = 10_000,
         time_fn: Callable[[], float] | None = None,
     ) -> None:
         self.max_messages = max_messages
         self.window_seconds = window_seconds
+        self.max_tracked_users = max(1, int(max_tracked_users))
         self._time_fn = time_fn or time.monotonic
-        self._buckets: dict[str, deque[float]] = defaultdict(deque)
+        self._lock = threading.Lock()
+        self._buckets: OrderedDict[str, deque[float]] = OrderedDict()
+
+    def _evict_if_needed(self, cutoff: float) -> None:
+        if len(self._buckets) < self.max_tracked_users:
+            return
+        # First drop expired buckets
+        stale_keys = [
+            uid
+            for uid, b in self._buckets.items()
+            if not b or b[-1] <= cutoff
+        ]
+        for key in stale_keys:
+            self._buckets.pop(key, None)
+        # If still at capacity, evict least-recently-used entries
+        while len(self._buckets) >= self.max_tracked_users:
+            self._buckets.popitem(last=False)
 
     def allow(self, user_id: str) -> bool:
         """Return True if `user_id` is within rate limits, False if throttled."""
         now = self._time_fn()
-        bucket = self._buckets[user_id]
         cutoff = now - self.window_seconds
-        while bucket and bucket[0] <= cutoff:
-            bucket.popleft()
-        if len(bucket) >= self.max_messages:
-            return False
-        bucket.append(now)
-        return True
+        with self._lock:
+            bucket = self._buckets.get(user_id)
+            if bucket is None:
+                self._evict_if_needed(cutoff)
+                bucket = deque()
+                self._buckets[user_id] = bucket
+            else:
+                self._buckets.move_to_end(user_id)
+
+            while bucket and bucket[0] <= cutoff:
+                bucket.popleft()
+            if len(bucket) >= self.max_messages:
+                return False
+            bucket.append(now)
+            return True
 
     def reset(self, user_id: str | None = None) -> None:
         """Clear rate-limit counters for one user or all users."""
-        if user_id is None:
-            self._buckets.clear()
-        else:
-            self._buckets.pop(user_id, None)
+        with self._lock:
+            if user_id is None:
+                self._buckets.clear()
+            else:
+                self._buckets.pop(user_id, None)
 
 
 class MessageOrchestrator:
@@ -118,6 +181,7 @@ class MessageOrchestrator:
         handoff_keywords: tuple[str, ...] = ("asesor", "humano", "soporte"),
         rate_limiter: SlidingWindowRateLimiter | None = None,
         history_window_size: int = 10,
+        max_message_chars: int = DEFAULT_MAX_MESSAGE_CHARS,
         logger: logging.Logger | None = None,
     ) -> None:
         self.db = db
@@ -126,6 +190,7 @@ class MessageOrchestrator:
         self.handoff_keywords = tuple(normalize_text(kw).strip() for kw in handoff_keywords if kw.strip())
         self.rate_limiter = rate_limiter or SlidingWindowRateLimiter()
         self.history_window_size = history_window_size
+        self.max_message_chars = max(64, int(max_message_chars))
         self.logger = logger or logging.getLogger("whatsapp_concierge")
 
     def process_message(
@@ -136,28 +201,34 @@ class MessageOrchestrator:
         customer_name: str | None = None,
     ) -> OrchestratorResult:
         """Process an incoming user message end-to-end and return the structured result."""
-        clean_text = (text or "").strip()
-        conversation = self.db.get_or_create_conversation(
-            user_id=user_id,
-            channel=channel,
-            customer_name=customer_name,
-        )
-        conv_id = int(conversation["id"])
+        masked_uid = mask_phone(user_id)
 
-        # 1. Rate limiting check
+        # 1. Rate limiting check BEFORE touching SQLite to avoid write amplification under abuse
         if not self.rate_limiter.allow(user_id):
-            self.logger.warning("Rate limit exceeded for user_id=%s on channel=%s", user_id, channel)
+            self.logger.warning("Rate limit exceeded for user=%s on channel=%s", masked_uid, channel)
+            existing_conv = self.db.get_conversation(user_id)
             return OrchestratorResult(
                 reply=(
                     "⏳ Has enviado demasiados mensajes en poco tiempo. "
                     "Por favor espera unos segundos antes de volver a escribir."
                 ),
                 user_id=user_id,
-                conversation_id=conv_id,
+                conversation_id=int(existing_conv["id"]) if existing_conv else 0,
                 status="rate_limited",
                 intent="rate_limited",
                 engine_used="system_rule",
             )
+
+        clean_text = sanitize_user_message(text, max_chars=self.max_message_chars)
+        safe_name = sanitize_customer_name(customer_name)
+
+        conversation = self.db.get_or_create_conversation(
+            user_id=user_id,
+            channel=channel,
+            customer_name=safe_name,
+        )
+        conv_id = int(conversation["id"])
+        effective_name = sanitize_customer_name(conversation.get("customer_name")) or safe_name
 
         if not clean_text:
             return OrchestratorResult(
@@ -227,7 +298,7 @@ class MessageOrchestrator:
             self.db.add_message(
                 conv_id, "assistant", reply, intent="human_handoff", engine_used="system_rule"
             )
-            self.logger.info("Escalated user_id=%s to human handoff (%s)", user_id, reason)
+            self.logger.info("Escalated user=%s to human handoff (%s)", masked_uid, reason)
             return OrchestratorResult(
                 reply=reply,
                 user_id=user_id,
@@ -246,7 +317,7 @@ class MessageOrchestrator:
         ai_response = self.ai_engine.generate_response(
             user_message=clean_text,
             history=prior_history,
-            customer_name=conversation.get("customer_name") or customer_name,
+            customer_name=effective_name,
             intent=intent,
         )
 
@@ -256,7 +327,7 @@ class MessageOrchestrator:
             lead_id = self._capture_lead_from_message(
                 conversation_id=conv_id,
                 user_id=user_id,
-                customer_name=conversation.get("customer_name") or customer_name,
+                customer_name=effective_name,
                 text=clean_text,
                 matched_skus=ai_response.matched_skus,
             )
@@ -271,8 +342,8 @@ class MessageOrchestrator:
         )
 
         self.logger.info(
-            "Processed message user_id=%s channel=%s intent=%s engine=%s lead_id=%s",
-            user_id,
+            "Processed message user=%s channel=%s intent=%s engine=%s lead_id=%s",
+            masked_uid,
             channel,
             ai_response.intent,
             ai_response.engine,
@@ -306,13 +377,13 @@ class MessageOrchestrator:
         return stripped in RESUME_TRIGGERS or any(trigger in norm for trigger in RESUME_TRIGGERS)
 
     def detect_intent(self, text: str) -> str:
-        """Lightweight rule-based intent detector for analytics, routing, and lead capture."""
+        """Lightweight rule-based intent detector using word boundaries."""
         norm = normalize_text(text).strip()
-        if any(trigger in norm for trigger in PURCHASE_TRIGGERS):
+        if _matches_any_trigger(norm, PURCHASE_TRIGGERS):
             return "purchase"
-        if any(trigger in norm for trigger in FAQ_TRIGGERS):
+        if _matches_any_trigger(norm, FAQ_TRIGGERS):
             return "faq"
-        if any(trigger in norm for trigger in CATALOG_TRIGGERS):
+        if _matches_any_trigger(norm, CATALOG_TRIGGERS):
             matched_products = self.catalog_manager.search(text, item_type="product", limit=1, min_score=1.5)
             return "product_inquiry" if matched_products else "catalog"
         if any(norm == g or norm.startswith(f"{g} ") for g in GREETING_TRIGGERS):
@@ -323,12 +394,69 @@ class MessageOrchestrator:
         return "general"
 
     @staticmethod
-    def _extract_quantity(text: str) -> int:
-        match = re.search(r"\b(\d{1,2})\b", text)
-        if match:
-            qty = int(match.group(1))
+    def _extract_quantity(
+        text: str,
+        product_name: str | None = None,
+        product_sku: str | None = None,
+    ) -> int:
+        """Extract purchase quantity while ignoring numbers embedded in product names, SKUs, or specs.
+
+        Examples:
+            "quiero comprar NovaBook Pro 14" (product="NovaBook Pro 14") -> 1
+            "quiero comprar 3 NovaBook Pro 14" (product="NovaBook Pro 14") -> 3
+            "me llevo VisionView 27 4K" (product="VisionView 27 4K USB-C") -> 1
+            "quiero comprar 2 KeyForge Mechanical 75%" -> 2
+        """
+        working = normalize_text(text)
+
+        # 1. Remove SKU and matched product name (including partial multi-word suffixes with numbers)
+        if product_sku:
+            norm_sku = normalize_text(product_sku).strip()
+            if norm_sku:
+                working = re.sub(re.escape(norm_sku), " ", working)
+
+        if product_name:
+            norm_prod = normalize_text(product_name).strip()
+            if norm_prod:
+                # Strip exact full product name first
+                working = re.sub(re.escape(norm_prod), " ", working)
+                # Strip any contiguous sub-phrase containing a digit from the product name
+                # e.g., for "VisionView 27 4K USB-C", also strips "visionview 27 4k" or "27 4k"
+                prod_tokens = [tok for tok in norm_prod.split() if tok]
+                for idx, tok in enumerate(prod_tokens):
+                    if re.search(r"\d", tok):
+                        # Remove "<prev_word> <num_token>" and "<num_token> <next_word>" pairs
+                        if idx > 0:
+                            pair_prev = f"{prod_tokens[idx - 1]} {tok}"
+                            working = re.sub(rf"\b{re.escape(pair_prev)}\b", " ", working)
+                        if idx + 1 < len(prod_tokens):
+                            pair_next = f"{tok} {prod_tokens[idx + 1]}"
+                            working = re.sub(rf"\b{re.escape(pair_next)}\b", " ", working)
+                        # If the numeric token itself is alphanumeric (like "4k", "100w", "75%"), strip it
+                        if not tok.isdigit():
+                            working = re.sub(re.escape(tok), " ", working)
+
+        # 2. Remove common hardware/spec tokens (100W, 4K, 75%, Pro 14, Gen 2, 16GB, etc.)
+        working = _SPEC_NUMBER_RE.sub(" ", working)
+        working = re.sub(r"\s+", " ", working).strip()
+
+        # 3. Prefer explicit quantity patterns ("2 unidades", "x3", "comprar 2", etc.)
+        for pattern in _EXPLICIT_QTY_PATTERNS:
+            match = pattern.search(working)
+            if match:
+                raw_num = next((g for g in match.groups() if g), None)
+                if raw_num:
+                    qty = int(raw_num)
+                    if 1 <= qty <= 50:
+                        return qty
+
+        # 4. Fallback to remaining standalone 1-2 digit numbers not belonging to product name/specs
+        fallback_match = re.search(r"\b(\d{1,2})\b", working)
+        if fallback_match:
+            qty = int(fallback_match.group(1))
             if 1 <= qty <= 50:
                 return qty
+
         return 1
 
     def _capture_lead_from_message(
@@ -340,7 +468,11 @@ class MessageOrchestrator:
         matched_skus: list[str],
     ) -> int:
         product = self.catalog_manager.get_by_sku(matched_skus[0]) if matched_skus else None
-        quantity = self._extract_quantity(text)
+        quantity = self._extract_quantity(
+            text=text,
+            product_name=product["name"] if product else None,
+            product_sku=product["sku"] if product else None,
+        )
         estimated_total = round(float(product["price"]) * quantity, 2) if product else 0.0
         status = "new" if (product and product.get("stock", 0) > 0) else "waitlist"
         return self.db.create_lead(

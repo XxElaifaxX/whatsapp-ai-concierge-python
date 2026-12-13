@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
+import hmac
+import json
 from pathlib import Path
-from typing import Iterator
+from typing import Any, Iterator
 
 import pytest
 from fastapi.testclient import TestClient
@@ -16,6 +19,18 @@ from core.catalog_manager import CatalogManager
 from core.database import DatabaseManager
 from core.orchestrator import MessageOrchestrator, SlidingWindowRateLimiter
 
+TEST_WEBHOOK_APP_SECRET = "test-webhook-app-secret-for-hmac-256"
+
+
+def sign_webhook_payload(payload: dict[str, Any] | bytes, secret: str = TEST_WEBHOOK_APP_SECRET) -> tuple[bytes, dict[str, str]]:
+    """Serialize payload and return (raw_bytes, headers) with valid Meta X-Hub-Signature-256."""
+    raw = payload if isinstance(payload, bytes) else json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    digest = hmac.new(secret.encode("utf-8"), raw, hashlib.sha256).hexdigest()
+    return raw, {
+        "Content-Type": "application/json",
+        "X-Hub-Signature-256": f"sha256={digest}",
+    }
+
 
 @pytest.fixture()
 def sample_catalog_path() -> Path:
@@ -25,6 +40,7 @@ def sample_catalog_path() -> Path:
 @pytest.fixture()
 def test_settings(sample_catalog_path: Path) -> Settings:
     return Settings(
+        environment="development",
         business_name="NovaTech Store",
         currency="USD",
         db_path=":memory:",
@@ -34,6 +50,7 @@ def test_settings(sample_catalog_path: Path) -> Settings:
         gemini_api_key="",
         gemini_model="gemini-4-hydrogen",
         whatsapp_verify_token="test-secret-verify-token",
+        whatsapp_app_secret=TEST_WEBHOOK_APP_SECRET,
         whatsapp_access_token="",
         whatsapp_phone_number_id="",
         rate_limit_max_messages=10,
@@ -90,6 +107,7 @@ def orchestrator(
 def meta_adapter(test_settings: Settings) -> MetaCloudAdapter:
     return MetaCloudAdapter(
         verify_token=test_settings.whatsapp_verify_token,
+        app_secret=test_settings.whatsapp_app_secret,
         access_token="",
         phone_number_id="",
     )

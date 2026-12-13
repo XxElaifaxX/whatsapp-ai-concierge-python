@@ -1,20 +1,33 @@
-"""FastAPI webhook server with Meta token verification and asynchronous message handling."""
+"""FastAPI webhook server with Meta HMAC-SHA256 verification and non-blocking message handling."""
 
 from __future__ import annotations
 
+import asyncio
+from contextlib import asynccontextmanager
 from typing import Any
 
-from fastapi import BackgroundTasks, FastAPI, HTTPException, Query
+import httpx
+from fastapi import BackgroundTasks, FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import PlainTextResponse
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from adapters.base_channel import OutgoingMessage
-from adapters.meta_cloud_adapter import MetaCloudAdapter
+from adapters.meta_cloud_adapter import MetaCloudAdapter, mask_phone
 from config import Settings
 from core.ai_engine import ConversationalAIEngine
 from core.catalog_manager import CatalogManager
 from core.database import DatabaseManager
 from core.orchestrator import MessageOrchestrator, SlidingWindowRateLimiter
 from utils.logger import setup_logger
+
+
+class MetaWebhookPayload(BaseModel):
+    """Validated top-level schema for Meta WhatsApp Cloud API webhook events."""
+
+    model_config = ConfigDict(extra="allow")
+
+    object: str = Field(..., min_length=1)
+    entry: list[dict[str, Any]] = Field(default_factory=list)
 
 
 def create_app(
@@ -26,8 +39,10 @@ def create_app(
     meta_adapter: MetaCloudAdapter | None = None,
     enable_file_logging: bool = True,
 ) -> FastAPI:
-    """Application factory enabling clean dependency injection for production and tests."""
+    """Application factory enabling clean dependency injection and fail-closed security."""
     cfg = settings or Settings.from_env()
+    cfg.validate_server_security()
+
     logger = setup_logger(
         name="whatsapp_concierge.api",
         log_dir=cfg.log_dir if enable_file_logging else None,
@@ -35,6 +50,7 @@ def create_app(
         enable_console=True,
     )
 
+    owns_db = db is None
     database = db or DatabaseManager(cfg.db_path)
     catalog = catalog_manager or CatalogManager(database, currency=cfg.currency)
     catalog.ensure_seeded(cfg.sample_catalog_path)
@@ -46,6 +62,8 @@ def create_app(
         business_name=cfg.business_name,
         currency=cfg.currency,
         max_output_tokens=cfg.gemini_max_output_tokens,
+        timeout_seconds=cfg.gemini_timeout_seconds,
+        max_message_chars=cfg.max_message_chars,
         logger=logger,
     )
 
@@ -61,35 +79,60 @@ def create_app(
         handoff_keywords=cfg.handoff_keywords,
         rate_limiter=rate_limiter,
         history_window_size=cfg.history_window_size,
+        max_message_chars=cfg.max_message_chars,
         logger=logger,
     )
 
     adapter = meta_adapter or MetaCloudAdapter(
         verify_token=cfg.whatsapp_verify_token,
+        app_secret=cfg.whatsapp_app_secret,
         access_token=cfg.whatsapp_access_token,
         phone_number_id=cfg.whatsapp_phone_number_id,
         api_version=cfg.whatsapp_api_version,
+        enforce_strict_security=cfg.is_production,
         logger=logger,
     )
 
+    @asynccontextmanager
+    async def lifespan(application: FastAPI):
+        application.state.http_client = httpx.AsyncClient(timeout=adapter.timeout_seconds)
+        try:
+            yield
+        finally:
+            await application.state.http_client.aclose()
+            if owns_db:
+                database.close()
+
+    docs_url = None if cfg.is_production else "/docs"
+    redoc_url = None if cfg.is_production else "/redoc"
+    openapi_url = None if cfg.is_production else "/openapi.json"
+
     app = FastAPI(
         title=f"{cfg.business_name} — WhatsApp AI Concierge API",
-        version="1.0.0",
+        version="1.1.0",
         description="Modular WhatsApp customer support & sales automation webhook server.",
+        docs_url=docs_url,
+        redoc_url=redoc_url,
+        openapi_url=openapi_url,
+        lifespan=lifespan,
     )
     app.state.settings = cfg
     app.state.db = database
     app.state.catalog_manager = catalog
     app.state.orchestrator = orch
     app.state.meta_adapter = adapter
+    app.state.http_client = None
 
     @app.get("/health")
     async def health_check() -> dict[str, Any]:
+        if cfg.is_production:
+            return {"status": "ok"}
+        catalog_items = await asyncio.to_thread(database.count_catalog_items)
         return {
             "status": "ok",
             "business_name": cfg.business_name,
             "ai_engine": "gemini" if engine.is_gemini_enabled else "fallback_local",
-            "catalog_items": database.count_catalog_items(),
+            "catalog_items": catalog_items,
         }
 
     @app.get("/webhook", response_class=PlainTextResponse)
@@ -111,27 +154,73 @@ def create_app(
 
     async def _dispatch_outbound(outgoing: OutgoingMessage) -> None:
         try:
-            await adapter.send_message_async(outgoing)
+            http_client = getattr(app.state, "http_client", None)
+            if http_client is not None:
+                await adapter.send_message_async(outgoing, client=http_client)
+            else:
+                await adapter.send_message_async(outgoing)
         except Exception as exc:  # pragma: no cover - network error safeguard
-            logger.error("Failed to dispatch outbound WhatsApp reply to %s: %s", outgoing.user_id, exc)
+            logger.error(
+                "Failed to dispatch outbound WhatsApp reply to %s (%s)",
+                mask_phone(outgoing.user_id),
+                type(exc).__name__,
+            )
 
     @app.post("/webhook")
     async def receive_webhook(
-        payload: dict[str, Any],
+        request: Request,
         background_tasks: BackgroundTasks,
+        x_hub_signature_256: str | None = Header(default=None, alias="X-Hub-Signature-256"),
     ) -> dict[str, Any]:
-        incoming_messages = adapter.receive_message(payload)
-        if not incoming_messages:
-            return {"status": "ignored", "processed_count": 0, "results": []}
+        raw_body = await request.body()
 
-        processed_results: list[dict[str, Any]] = []
+        # Fail-closed HMAC-SHA256 verification for every incoming webhook POST
+        if not adapter.app_secret:
+            logger.error("Rejected POST /webhook: WHATSAPP_APP_SECRET is not configured.")
+            raise HTTPException(
+                status_code=403,
+                detail="Webhook signature verification is not configured.",
+            )
+        if not adapter.verify_signature(raw_body, x_hub_signature_256):
+            logger.warning("Rejected POST /webhook with missing or invalid X-Hub-Signature-256.")
+            raise HTTPException(status_code=403, detail="Invalid webhook signature.")
+
+        try:
+            validated_payload = MetaWebhookPayload.model_validate_json(raw_body)
+        except ValidationError as exc:
+            logger.warning("Rejected malformed webhook payload: %s", exc.error_count())
+            raise HTTPException(status_code=422, detail="Invalid webhook payload structure.") from exc
+
+        incoming_messages = adapter.receive_message(validated_payload.model_dump())
+        if not incoming_messages:
+            return {"status": "ignored", "processed_count": 0}
+
+        processed_count = 0
         for incoming in incoming_messages:
-            result = orch.process_message(
+            # Idempotency / deduplication on Meta's wamid
+            if incoming.message_id:
+                is_new = await asyncio.to_thread(
+                    database.register_webhook_message,
+                    incoming.message_id,
+                )
+                if not is_new:
+                    logger.info("Skipping duplicate webhook message_id=%s", incoming.message_id)
+                    continue
+
+            # Offload blocking SQLite + Gemini execution from the asyncio event loop
+            result = await asyncio.to_thread(
+                orch.process_message,
                 user_id=incoming.user_id,
                 text=incoming.text,
                 channel=incoming.channel,
                 customer_name=incoming.customer_name,
             )
+            processed_count += 1
+
+            # Avoid dispatching outbound replies for throttled burst requests
+            if result.status == "rate_limited":
+                continue
+
             outgoing = OutgoingMessage(
                 user_id=result.user_id,
                 text=result.reply,
@@ -143,24 +232,10 @@ def create_app(
                 },
             )
             background_tasks.add_task(_dispatch_outbound, outgoing)
-            processed_results.append(
-                {
-                    "user_id": result.user_id,
-                    "conversation_id": result.conversation_id,
-                    "status": result.status,
-                    "intent": result.intent,
-                    "engine_used": result.engine_used,
-                    "handoff_triggered": result.handoff_triggered,
-                    "lead_created": result.lead_created,
-                    "lead_id": result.lead_id,
-                    "reply": result.reply,
-                }
-            )
 
         return {
-            "status": "received",
-            "processed_count": len(processed_results),
-            "results": processed_results,
+            "status": "ok",
+            "processed_count": processed_count,
         }
 
     return app

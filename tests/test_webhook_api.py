@@ -8,6 +8,7 @@ from fastapi.testclient import TestClient
 
 from adapters.meta_cloud_adapter import MetaCloudAdapter
 from core.database import DatabaseManager
+from tests.conftest import sign_webhook_payload
 
 
 def _build_meta_text_payload(
@@ -100,23 +101,23 @@ def test_post_webhook_processes_message_persists_history_and_dispatches_reply(
         sender_phone="5215512345678",
         body="¿Cuánto cuesta el monitor 4K?",
         customer_name="Laura Gómez",
+        message_id="wamid.MSG_MONITOR_1",
     )
-    response = api_client.post("/webhook", json=payload)
+    raw, headers = sign_webhook_payload(payload)
+    response = api_client.post("/webhook", content=raw, headers=headers)
     assert response.status_code == 200
     data = response.json()
-    assert data["status"] == "received"
-    assert data["processed_count"] == 1
-
-    result = data["results"][0]
-    assert result["user_id"] == "5215512345678"
-    assert result["engine_used"] == "fallback_local"
-    assert "$379.00" in result["reply"]
+    assert data == {"status": "ok", "processed_count": 1}
+    # Security check: internal reply/IDs are NOT echoed in webhook HTTP response
+    assert "results" not in data
+    assert "reply" not in data
 
     # Outbound background task dispatched through MetaCloudAdapter
     assert send_mock.await_count == 1
     dispatched = send_mock.await_args.args[0]
     assert dispatched.user_id == "5215512345678"
     assert "VisionView 27 4K USB-C" in dispatched.text
+    assert "$379.00" in dispatched.text
 
     # Conversation & turns persisted in SQLite
     conv = db.get_conversation("5215512345678")
@@ -148,38 +149,42 @@ def test_post_webhook_ignores_delivery_status_updates(api_client: TestClient) ->
             }
         ],
     }
-    response = api_client.post("/webhook", json=status_payload)
+    raw, headers = sign_webhook_payload(status_payload)
+    response = api_client.post("/webhook", content=raw, headers=headers)
     assert response.status_code == 200
-    assert response.json() == {"status": "ignored", "processed_count": 0, "results": []}
+    assert response.json() == {"status": "ignored", "processed_count": 0}
 
 
 def test_post_webhook_handoff_and_purchase_lead(
     api_client: TestClient,
     db: DatabaseManager,
 ) -> None:
-    # 1. Purchase creates a lead via webhook
+    # 1. Purchase creates a lead via signed webhook
     purchase_payload = _build_meta_text_payload(
         sender_phone="573001112233",
         body="Quiero comprar 1 SoundPulse ANC Pro",
         customer_name="Mateo Ruiz",
+        message_id="wamid.BUY_1",
     )
-    res_buy = api_client.post("/webhook", json=purchase_payload)
+    raw_buy, headers_buy = sign_webhook_payload(purchase_payload)
+    res_buy = api_client.post("/webhook", content=raw_buy, headers=headers_buy)
     assert res_buy.status_code == 200
-    buy_result = res_buy.json()["results"][0]
-    assert buy_result["lead_created"] is True
-    assert len(db.get_leads("573001112233")) == 1
+    assert res_buy.json() == {"status": "ok", "processed_count": 1}
+    leads = db.get_leads("573001112233")
+    assert len(leads) == 1
+    assert leads[0]["quantity"] == 1
 
-    # 2. Handoff escalates session via webhook
+    # 2. Handoff escalates session via signed webhook
     handoff_payload = _build_meta_text_payload(
         sender_phone="573001112233",
         body="Necesito soporte con mi factura",
         customer_name="Mateo Ruiz",
+        message_id="wamid.HANDOFF_1",
     )
-    res_handoff = api_client.post("/webhook", json=handoff_payload)
+    raw_ho, headers_ho = sign_webhook_payload(handoff_payload)
+    res_handoff = api_client.post("/webhook", content=raw_ho, headers=headers_ho)
     assert res_handoff.status_code == 200
-    handoff_result = res_handoff.json()["results"][0]
-    assert handoff_result["handoff_triggered"] is True
-    assert handoff_result["status"] == "needs_human_handoff"
+    assert res_handoff.json() == {"status": "ok", "processed_count": 1}
 
     conv = db.get_conversation("573001112233")
     assert conv is not None

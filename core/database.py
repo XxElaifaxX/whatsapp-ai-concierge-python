@@ -28,6 +28,7 @@ class DatabaseManager:
         self._conn.row_factory = sqlite3.Row
         with self._lock:
             self._conn.execute("PRAGMA foreign_keys = ON;")
+            self._conn.execute("PRAGMA busy_timeout = 5000;")
             if self.db_path != ":memory:":
                 self._conn.execute("PRAGMA journal_mode = WAL;")
         self._initialize_schema()
@@ -93,6 +94,11 @@ class DatabaseManager:
 
         CREATE INDEX IF NOT EXISTS idx_leads_user_id
             ON customer_leads(user_id);
+
+        CREATE TABLE IF NOT EXISTS processed_webhook_messages (
+            message_id TEXT PRIMARY KEY,
+            received_at TEXT NOT NULL
+        );
         """
         with self._lock:
             self._conn.executescript(schema_sql)
@@ -105,6 +111,24 @@ class DatabaseManager:
                 "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name;"
             ).fetchall()
         return [row["name"] for row in rows]
+
+    def register_webhook_message(self, message_id: str) -> bool:
+        """Record an incoming Meta `wamid` idempotently.
+
+        Returns:
+            True if the message is new and was recorded; False if already processed.
+        """
+        clean_id = (message_id or "").strip()
+        if not clean_id:
+            return True
+        now = _utc_now()
+        with self._lock:
+            cursor = self._conn.execute(
+                "INSERT OR IGNORE INTO processed_webhook_messages (message_id, received_at) VALUES (?, ?);",
+                (clean_id, now),
+            )
+            self._conn.commit()
+            return cursor.rowcount > 0
 
     # ------------------------------------------------------------------
     # Conversations

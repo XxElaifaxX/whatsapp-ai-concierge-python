@@ -21,6 +21,9 @@ from core.orchestrator import MessageOrchestrator, SlidingWindowRateLimiter
 from utils.logger import setup_logger
 
 
+MAX_WEBHOOK_BODY_BYTES = 256 * 1024  # 256 KB hard cap against RAM DoS
+
+
 class MetaWebhookPayload(BaseModel):
     """Validated top-level schema for Meta WhatsApp Cloud API webhook events."""
 
@@ -172,7 +175,23 @@ def create_app(
         background_tasks: BackgroundTasks,
         x_hub_signature_256: str | None = Header(default=None, alias="X-Hub-Signature-256"),
     ) -> dict[str, Any]:
-        raw_body = await request.body()
+        # Hard body size limit before buffering to prevent RAM exhaustion DoS
+        content_length_hdr = request.headers.get("content-length")
+        if content_length_hdr:
+            try:
+                if int(content_length_hdr) > MAX_WEBHOOK_BODY_BYTES:
+                    raise HTTPException(status_code=413, detail="Webhook payload too large.")
+            except ValueError:
+                raise HTTPException(status_code=400, detail="Invalid Content-Length header.")
+
+        chunks: list[bytes] = []
+        total_bytes = 0
+        async for chunk in request.stream():
+            total_bytes += len(chunk)
+            if total_bytes > MAX_WEBHOOK_BODY_BYTES:
+                raise HTTPException(status_code=413, detail="Webhook payload too large.")
+            chunks.append(chunk)
+        raw_body = b"".join(chunks)
 
         # Fail-closed HMAC-SHA256 verification for every incoming webhook POST
         if not adapter.app_secret:

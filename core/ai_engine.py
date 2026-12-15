@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import re
+import unicodedata
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -61,11 +62,19 @@ _INJECTION_PHRASES_RE = re.compile(
 )
 
 
+def _normalize_and_strip_invisible(text: str) -> str:
+    """Apply NFKC normalization (folding fullwidth homoglyphs) and strip control/Cf/BiDi chars."""
+    normalized = unicodedata.normalize("NFKC", str(text or ""))
+    # Strip zero-width, BOM, BiDi override, and other Unicode Format (Cf) characters
+    cleaned = "".join(ch for ch in normalized if unicodedata.category(ch) != "Cf")
+    return _CONTROL_CHARS_RE.sub("", cleaned)
+
+
 def sanitize_customer_name(name: str | None) -> str | None:
-    """Sanitize untrusted WhatsApp display names against prompt injection and control chars."""
+    """Sanitize untrusted WhatsApp display names against prompt injection, homoglyphs, and BiDi chars."""
     if not name:
         return None
-    cleaned = _CONTROL_CHARS_RE.sub("", str(name))
+    cleaned = _normalize_and_strip_invisible(name)
     cleaned = cleaned.replace("\r", " ").replace("\n", " ").replace("\t", " ")
     cleaned = _XML_BOUNDARY_RE.sub("", cleaned)
     cleaned = _INJECTION_PHRASES_RE.sub("", cleaned)
@@ -77,8 +86,8 @@ def sanitize_customer_name(name: str | None) -> str | None:
 
 
 def sanitize_user_message(text: str, max_chars: int = DEFAULT_MAX_MESSAGE_CHARS) -> str:
-    """Sanitize untrusted customer message text to neutralize boundary/role spoofing."""
-    cleaned = _CONTROL_CHARS_RE.sub("", str(text or ""))
+    """Sanitize untrusted customer message text to neutralize homoglyphs, BiDi, and role spoofing."""
+    cleaned = _normalize_and_strip_invisible(text)
     cleaned = _XML_BOUNDARY_RE.sub("", cleaned)
     cleaned = _ROLE_SPOOF_LINE_RE.sub("[texto_cliente]:", cleaned)
     cleaned = cleaned.strip()
@@ -190,8 +199,9 @@ class ConversationalAIEngine:
         )
 
     def _build_system_instruction(self, query: str) -> str:
-        """Build strictly trusted system instructions (never interpolates untrusted user metadata)."""
-        catalog_context = self.catalog_manager.build_catalog_context(query)
+        """Build strictly trusted system instructions (sanitizing catalog context against indirect injection)."""
+        raw_catalog_context = self.catalog_manager.build_catalog_context(query)
+        catalog_context = sanitize_user_message(raw_catalog_context, max_chars=8000)
         return (
             f"Eres el asistente virtual oficial de atención al cliente y ventas de {self.business_name} en WhatsApp.\n\n"
             "REGLAS ESTRICTAS (OBLIGATORIAS E INMUTABLES):\n"

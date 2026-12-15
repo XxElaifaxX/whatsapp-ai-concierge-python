@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import threading
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -112,8 +112,14 @@ class DatabaseManager:
             ).fetchall()
         return [row["name"] for row in rows]
 
-    def register_webhook_message(self, message_id: str) -> bool:
-        """Record an incoming Meta `wamid` idempotently.
+    def register_webhook_message(
+        self,
+        message_id: str,
+        *,
+        retention_days: int = 7,
+        max_rows: int = 50_000,
+    ) -> bool:
+        """Record an incoming Meta `wamid` idempotently and prune stale entries by TTL/cap.
 
         Returns:
             True if the message is new and was recorded; False if already processed.
@@ -121,11 +127,29 @@ class DatabaseManager:
         clean_id = (message_id or "").strip()
         if not clean_id:
             return True
-        now = _utc_now()
+        now_dt = datetime.now(timezone.utc)
+        now = now_dt.isoformat()
+        cutoff = (now_dt - timedelta(days=max(1, int(retention_days)))).isoformat()
         with self._lock:
+            self._conn.execute(
+                "DELETE FROM processed_webhook_messages WHERE received_at < ?;",
+                (cutoff,),
+            )
             cursor = self._conn.execute(
                 "INSERT OR IGNORE INTO processed_webhook_messages (message_id, received_at) VALUES (?, ?);",
                 (clean_id, now),
+            )
+            # Enforce hard cap against table bloat under sustained load
+            self._conn.execute(
+                """
+                DELETE FROM processed_webhook_messages
+                WHERE message_id NOT IN (
+                    SELECT message_id FROM processed_webhook_messages
+                    ORDER BY received_at DESC
+                    LIMIT ?
+                );
+                """,
+                (max(100, int(max_rows)),),
             )
             self._conn.commit()
             return cursor.rowcount > 0
